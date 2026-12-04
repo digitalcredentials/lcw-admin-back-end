@@ -6,7 +6,8 @@
 > fix them during the alpha.
 
 Administration of **Learner Credential Wallet accounts**: viewing them,
-searching them, listing who agreed to be contacted, and deleting them. An
+searching them, listing who agreed to be contacted, and deleting them; and of
+the **alpha sign-up queue**: inviting the next group. An
 HTTP API of AWS Lambda functions behind a zcap-signature authorizer, deployed
 with AWS SAM. The console that drives it is
 [lcw-admin-front-end](https://github.com/digitalcredentials/lcw-admin-front-end).
@@ -23,7 +24,8 @@ them: **the accounts table** (`lcw-accounts`). That table holds an email, the
 back, timestamps, and the tester's answer to "Contact me with news and
 updates" (`contactOptIn`, `contactOptInUpdatedAt`; a row without them, an
 account registered before the question, reads as not agreed). That is the
-whole of what can be administered here.
+whole of what can be administered here, apart from the alpha sign-up queue
+(below), which belongs to lcw-welcome.
 
 Credentials are not in it. They live, encrypted, in the account's storage
 Space on the PWS server, which this API holds **no permission of any kind
@@ -44,12 +46,17 @@ open its storage, copy it, or destroy it.
 | GET | `/accounts/{email}` | One account, with everything admins have done to it |
 | DELETE | `/accounts/{email}` | Removes the account row, recording it first |
 | GET | `/audit` | Recorded admin actions, newest first; `?limit=` and `?cursor=` page |
+| GET | `/alpha-signups` | The alpha sign-up queue: counts, who's next (`?next=`), the failed ones, and the last invite run |
+| POST | `/alpha-invites` | Starts "invite the next N" in the background, recording it first; answers its `runId` |
+| GET | `/alpha-invites/{runId}` | How a run this console started is doing |
+| POST | `/alpha-signups/{email}/put-back` | Puts a failed sign-up back in the queue, recording it first |
 
-Three tables are involved. `lcw-accounts` (the accounts) is **owned by the
-lcw-back-end stack**; this stack references it by name through the
-`AccountTableName` parameter and never declares it, because two stacks
-declaring one table would contend over it. `lcw-admin` and `lcw-admin-audit`
-are declared here.
+Five tables are involved, three of them other stacks'. `lcw-accounts` (the
+accounts) is **owned by the lcw-back-end stack**; this stack references it by
+name through the `AccountTableName` parameter and never declares it, because
+two stacks declaring one table would contend over it. `lcw-admin` and
+`lcw-admin-audit` are declared here. The alpha sign-up routes use the other
+two, owned by lcw-welcome's sign-up stack (see "Alpha sign-ups").
 
 ## How authorization works
 
@@ -95,8 +102,9 @@ letter case aside.
 **A request body has to be authenticated in two places.** An HTTP API
 authorizer event carries headers but no body, so verifying the signature proves
 the signed `Digest` header is genuine while proving nothing about the bytes that
-actually arrived. No handler acts on a body today, but one that does must
-re-check it against that digest and refuse a mismatch.
+actually arrived. So a handler that acts on a body re-checks it against that
+digest and refuses a mismatch (`readBody` in
+[`src/shared/request.mjs`](src/shared/request.mjs)).
 
 That is only worth anything if the digest was signed, and by default it is not
 always required to be. `@interop/http-signature-zcap-verify` adds `digest` to
@@ -182,6 +190,70 @@ account, filters and searches them in the browser, and exports the filtered
 rows as a CSV, so "who agreed to be contacted" is its Contact column set to
 Agreed.
 
+## Alpha sign-ups
+
+People sign up for the alpha on the welcome page, through lcw-welcome's
+sign-up service. The first 100 are invited straight away; the rest wait in a
+queue, and an admin invites the next group from here (the console's "Alpha
+sign-ups" tab). The exact JSON each route answers, and how the console should
+use it, is in [the comment on #5][contract], with
+[two changes since][contract-changes]; this section is the why.
+
+**The tables and the function are lcw-welcome's.** The sign-ups table
+(`lcw-welcome-signups`), the counters table (`lcw-welcome-counters`) and the
+"invite the next N" function (`lcw-welcome-invite`) belong to the lcw-welcome
+stack and are referenced here by name (`SignupsTableName`,
+`CountersTableName`, `InviteFunctionName`), as `AccountTableName` is. This
+stack only reads them, except one write: putting a failed sign-up back in the
+queue. lcw-welcome's `signup/README.md`, "Inviting the next group", is how
+they're meant to be used, and these routes follow it.
+
+**Starting a run never invites a group the admin didn't see.** The console
+sends `ifLastRun`, the last run it showed the admin. The route refuses if a
+run is going or another has started since (recording nothing), then records
+the start and invokes the function once, in the background
+(`InvocationType: Event`). The function checks again, so two admins clicking
+at once invite N people, not 2N, even when Lambda holds the second start back
+until the first has finished. The invoke is never retried: a retried start is
+a second run. If Lambda refuses the invoke outright (a 4xx), it certainly
+didn't start, and an `alpha-invite.start.aborted` record says so; if there's
+no answer, it may have, so the route answers 502 with the `runId` and the
+console follows it like any other.
+
+**How a run is read.** Each run is in two places in the counters table: the
+`invite-run` row (the run going now, or the last one) and, for a console start,
+its own record (`invite-run#<runId>`, kept 7 days). The run writes its record
+before it frees the row, and only one runs at a time, so the routes read the
+row first and then the record, never together, and the record wins when they
+disagree (`runState` in `src/shared/invite-run.mjs`). Read the other way round, a
+run finishing between the two reads would show as no sign at all. A lock
+counts as held until 5 seconds after its `lockedUntil`, since the function
+compares it with Lambda's clock, not this function's.
+
+**No codes or invite links.** Sign-up rows hold each person's registration
+code and invite link. The guarantee is the code: every read and write names
+its attributes, and none asks for those. IAM narrows each function to the same
+attributes (`dynamodb:Attributes`, kept in step with the code by
+`src/test/template.test.mjs`), as a second fence; it may not cover every way a
+request can return a row, and `sam local` doesn't enforce it.
+
+**Runs keep counts, not addresses.** A put-back's audit record does keep the
+person's email, as every record names its target; removing someone from
+lcw-welcome therefore includes deleting their records here by hand
+(lcw-welcome's RUNBOOK.md, "Removing someone").
+
+**Time limits.** Each call these four make gives up after 1.5 seconds and is
+tried once, except the audit log's writes, which keep the SDK's retries (the
+recorder recognises its own retried write). The two POST routes have 20
+seconds, enough for every step and a correction; a start with under 8 seconds
+left before its invoke doesn't invoke at all. These limits need
+`throwOnRequestTimeout`, which only newer SDKs have, so these four functions
+bundle their own pinned `@aws-sdk/client-dynamodb` and `@aws-sdk/client-lambda`
+(`src/package.json`) rather than using the Lambda runtime's.
+
+[contract]: https://github.com/digitalcredentials/lcw-admin-back-end/issues/5#issuecomment-7357321919
+[contract-changes]: https://github.com/digitalcredentials/lcw-admin-back-end/issues/5#issuecomment-7395897452
+
 ## Running it locally
 
 DynamoDB Local stands in for the real tables, so nothing here needs AWS
@@ -229,18 +301,30 @@ It creates the local `lcw-accounts` table if it is missing, seeds two
 throwaway accounts of its own (one that agreed to be contacted, one registered
 before the question), lists, filters and reads them, deletes both, and checks
 that the deletions were recorded with the whole row. It never touches accounts
-it did not create.
+it did not create. Add `--alpha` to check the alpha sign-up routes too; they
+need a stand-in for Lambda and lcw-welcome's code (AGENTS.md).
+
+Under `sam local`, `POST /alpha-invites` refuses to start anything unless
+`LambdaEndpointUrl` names a stand-in: a local API starting the real invite
+function would invite real people.
 
 ## Tests
 
 ```bash
-npm test        # authorizer, in-process, against real signed invocations
+npm test        # the authorizer and the alpha sign-up routes, in-process
 ```
 
-These are the tests that matter most here: they sign genuine invocations and
+The authorizer's tests matter most here: they sign genuine invocations and
 assert that a non-admin is refused, that a signature cannot be replayed against
 another route or another method, and that claiming a registered admin's `keyId`
 without their key does not work.
+
+The alpha sign-up routes' tests (`src/test/`, one file per route) run each
+handler against mocked DynamoDB and Lambda clients: how a run's state is
+worked out when the row and the record disagree, what each route refuses
+before recording anything, and when it says an action didn't happen.
+`template.test.mjs` checks that the IAM attribute lists match what the code
+reads and writes.
 
 ## Four things that will bite you
 
@@ -282,7 +366,17 @@ sam deploy --stack-name lcw-admin-api --resolve-s3 --capabilities CAPABILITY_IAM
 ```
 
 - `AccountTableName` defaults to `lcw-accounts`, lcw-back-end's table; name it
-  explicitly anyway, since it is the one table here that is not this stack's.
+  explicitly anyway, since it is not this stack's.
+- `SignupsTableName`, `CountersTableName` and `InviteFunctionName` default to
+  lcw-welcome's names (`lcw-welcome-signups`, `lcw-welcome-counters`,
+  `lcw-welcome-invite`). The lcw-welcome sign-up stack must be deployed in the
+  same account and region first; its `SignupsTableName` and
+  `CountersTableName` outputs name the tables.
+- The alpha routes' IAM uses attribute-level conditions (`dynamodb:Attributes`,
+  `dynamodb:Select`, `dynamodb:LeadingKeys`), which `sam local` doesn't
+  enforce. Right after a deploy, check that the console's "Alpha sign-ups" tab
+  loads and that a put-back works on a failed sign-up: a condition that's
+  wrong shows as a 500 there.
 - `ApiDomainName` and `HostedZoneId` make the stack create the custom domain,
   its certificate (validated through the zone) and the alias record, so the
   host is known before the first deploy. `ExpectedHost` has no default and must

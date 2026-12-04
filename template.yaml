@@ -1,10 +1,13 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Admin API for Learner Credential Wallet accounts. An HTTP API whose every
-  route is gated by a zcap-signature Lambda authorizer that admits only DIDs
-  registered in this stack's own admin table. Reads and writes the wallet
-  accounts table owned by the lcw-back-end stack; touches nothing else.
+  Admin API for Learner Credential Wallet accounts and the alpha sign-up
+  queue. An HTTP API whose every route is gated by a zcap-signature Lambda
+  authorizer that admits only DIDs registered in this stack's own admin table.
+  Reads and writes the wallet accounts table owned by the lcw-back-end stack.
+  Reads the lcw-welcome sign-up stack's sign-ups and counters tables, puts a
+  failed sign-up back in the queue, and invokes its invite function. Touches
+  nothing else.
 
 Parameters:
   AccountTableName:
@@ -57,6 +60,33 @@ Parameters:
       service (e.g. http://lcw-dynamodb:8000 for DynamoDB Local reached from a
       sam local container). Left empty in every deployed environment, where the
       functions then build their DynamoDB clients with no endpoint override.
+    Default: ''
+  SignupsTableName:
+    Type: String
+    Description: >
+      The alpha sign-ups table. Owned and declared by the lcw-welcome sign-up
+      stack (its SignupsTableName output); this stack only reads it, and puts a
+      failed sign-up back in the queue.
+    Default: lcw-welcome-signups
+  CountersTableName:
+    Type: String
+    Description: >
+      The lcw-welcome sign-up stack's counters table (its CountersTableName
+      output). This stack reads only its invite-run row and the invite-run#
+      records, which say how "invite the next N" runs went.
+    Default: lcw-welcome-counters
+  InviteFunctionName:
+    Type: String
+    Description: >
+      lcw-welcome's "invite the next N" function, which POST /alpha-invites
+      starts in the background. Owned by the lcw-welcome sign-up stack.
+    Default: lcw-welcome-invite
+  LambdaEndpointUrl:
+    Type: String
+    Description: >
+      Local development only: a Lambda endpoint to invoke the invite function
+      at instead of the real service (a stand-in, for sam local). Left empty in
+      every deployed environment.
     Default: ''
 
 Conditions:
@@ -375,6 +405,8 @@ Resources:
           - .js=.mjs
         EntryPoints:
           - account-delete/index.mjs
+        # The runtime's SDK, not the copy src/package.json pins for the alpha
+        # functions: this function's time limits don't depend on it
         External:
           - '@aws-sdk/*'
 
@@ -413,6 +445,295 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /aws/lambda/lcw-admin-audit-list
+      RetentionInDays: 30
+
+  # ---- Alpha sign-ups: lcw-welcome's queue, and "invite the next N"
+  #
+  # The tables and the invite function belong to the lcw-welcome sign-up stack,
+  # referenced by name. Its signup/README.md, "Inviting the next group", is how
+  # they're used; the comment on lcw-admin-back-end#5 is the routes' JSON.
+  # These are bundled with their own pinned AWS SDK (src/package.json),
+  # not the runtime's: their time limits depend on the SDK honouring
+  # throwOnRequestTimeout (shared/clients.mjs). That SDK require()s node
+  # builtins from CJS, which esbuild's ESM output can't do without the
+  # createRequire banner each has: the authorizer's problem (README, "Four
+  # things that will bite you", 4), from a different package.
+
+  AlphaSignupsGetFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-signups-get
+      Description: The alpha sign-up queue, the failed ones, and the last invite run
+      CodeUri: src/
+      Handler: alpha-signups-get/index.handler
+      # As the deletion has: Lambda gives CPU with memory, and the first call
+      # in a new container (the SDK's lazy loading, TLS) must fit its limit
+      MemorySize: 256
+      # Its reads run alongside each other, 1.5 seconds each at most; the
+      # counts follow every page
+      Timeout: 10
+      Environment:
+        Variables:
+          SIGNUPS_TABLE_NAME: !Ref SignupsTableName
+          COUNTERS_TABLE_NAME: !Ref CountersTableName
+      Policies:
+        - Statement:
+            # Every query names these attributes, or only counts (READ in
+            # alpha-signups-get/index.mjs; kept in step by
+            # test/template.test.mjs). Sign-up rows also hold each person's
+            # registration code and invite link, which the code never asks for.
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SignupsTableName}/index/status-index
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:Attributes:
+                    - email
+                    - name
+                    - organization
+                    - signedUpAt
+                    - status
+                    - autoInvite
+                    - claimedAt
+                    - failures
+                # A query must name its attributes or only count. Whether AWS
+                # refuses one that names none isn't checked yet (README)
+                StringEqualsIfExists:
+                  dynamodb:Select:
+                    - SPECIFIC_ATTRIBUTES
+                    - COUNT
+            # The counters table holds other rows (IP hashes among them): only
+            # the run's row and its records can be read
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CountersTableName}
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - invite-run
+                    - invite-run#*
+      LoggingConfig:
+        LogGroup: !Ref AlphaSignupsGetLogGroup
+      Events:
+        GetRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: GET
+            Path: /alpha-signups
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-signups-get/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaSignupsGetLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-signups-get
+      RetentionInDays: 30
+
+  # Starts "invite the next N" in the background and answers its runId. Never
+  # retries the invoke: a retried start is a second run.
+  AlphaInvitesStartFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-invites-start
+      Description: Starts lcw-welcome's "invite the next N", recording it first
+      CodeUri: src/
+      Handler: alpha-invites-start/index.handler
+      MemorySize: 256
+      # Two reads, an audit record with its retries, the invoke, and perhaps a
+      # correction: about 15 seconds at worst. Being killed after the invoke
+      # would lose the runId the console follows the run by.
+      Timeout: 20
+      Environment:
+        Variables:
+          COUNTERS_TABLE_NAME: !Ref CountersTableName
+          INVITE_FUNCTION_NAME: !Ref InviteFunctionName
+          LAMBDA_ENDPOINT_URL: !Ref LambdaEndpointUrl
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CountersTableName}
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - invite-run
+                    - invite-run#*
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt AuditTable.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${InviteFunctionName}
+      LoggingConfig:
+        LogGroup: !Ref AlphaInvitesStartLogGroup
+      Events:
+        StartRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: POST
+            Path: /alpha-invites
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-invites-start/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaInvitesStartLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-invites-start
+      RetentionInDays: 30
+
+  AlphaInvitesGetFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-invites-get
+      Description: How a run of "invite the next N" this console started is doing
+      CodeUri: src/
+      Handler: alpha-invites-get/index.handler
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          COUNTERS_TABLE_NAME: !Ref CountersTableName
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CountersTableName}
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - invite-run
+                    - invite-run#*
+      LoggingConfig:
+        LogGroup: !Ref AlphaInvitesGetLogGroup
+      Events:
+        GetRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: GET
+            Path: /alpha-invites/{runId}
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-invites-get/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaInvitesGetLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-invites-get
+      RetentionInDays: 30
+
+  # Puts a failed sign-up back in the queue, recording it first. The only write
+  # this stack makes to lcw-welcome's tables.
+  AlphaSignupPutBackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-signup-put-back
+      Description: Puts a failed alpha sign-up back in the queue, recording it first
+      CodeUri: src/
+      Handler: alpha-signup-put-back/index.handler
+      MemorySize: 256
+      # A read, an audit record with its retries, the write, and perhaps a
+      # correction with its retries: about 13 seconds at worst
+      Timeout: 20
+      Environment:
+        Variables:
+          SIGNUPS_TABLE_NAME: !Ref SignupsTableName
+      Policies:
+        - Statement:
+            # The read and the write name only these attributes, besides the
+            # key (READ and WRITE in alpha-signup-put-back/index.mjs; kept in
+            # step by test/template.test.mjs). The row also holds the person's
+            # registration code and invite link, which the code never asks for.
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SignupsTableName}
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:Attributes:
+                    - email
+                    - status
+                    - failures
+                StringEqualsIfExists:
+                  dynamodb:Select: SPECIFIC_ATTRIBUTES
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SignupsTableName}
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:Attributes:
+                    - email
+                    - status
+                    - failures
+                StringEqualsIfExists:
+                  dynamodb:ReturnValues: NONE
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt AuditTable.Arn
+      LoggingConfig:
+        LogGroup: !Ref AlphaSignupPutBackLogGroup
+      Events:
+        PutBackRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: POST
+            Path: /alpha-signups/{email}/put-back
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-signup-put-back/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaSignupPutBackLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-signup-put-back
       RetentionInDays: 30
 
   # ---- Tables owned by this stack

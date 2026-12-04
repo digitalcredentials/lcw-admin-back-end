@@ -9,6 +9,10 @@
 // filters, reads and deletes them through the API. It never touches accounts
 // it did not create, so it is safe to run alongside the wallet's own local
 // stack.
+//
+// With --alpha it also checks the alpha sign-up routes (scripts/smoke-alpha.mjs,
+// which says what they need). Those reset the local invite-run row and add and
+// remove sign-ups of their own in lcw-welcome's local tables.
 import '@interop/http-client'
 import { signCapabilityInvocation } from '@interop/http-signature-zcap-invoke'
 import { createHeaderValue } from '@interop/http-digest-header'
@@ -215,6 +219,31 @@ check('GET /audit pages, newest first', firstPage.status === 200 &&
 const secondPage = await call('GET', `/audit?limit=1&cursor=${encodeURIComponent(firstPage.body.nextCursor ?? '')}`)
 check('the next page continues where the first left off', secondPage.status === 200 &&
   secondPage.body.entries?.[0]?.targetEmail === EARLIER_EMAIL, secondPage.body.entries)
+
+// The alpha sign-up routes (scripts/smoke-alpha.mjs), only with --alpha. They
+// need lcw-welcome's signup/src, with its packages installed, for the real
+// invite code, and the API started with LambdaEndpointUrl pointing at the
+// stand-in (AGENTS.md).
+if (!args.alpha) {
+  console.log('\nSkipped the alpha sign-up routes: add --alpha to check them (AGENTS.md says what they need)')
+} else {
+  console.log('\nAlpha sign-ups\n')
+  const { runAlphaChecks } = await import('./smoke-alpha.mjs')
+  try {
+    await runAlphaChecks({
+      call,
+      check,
+      dynamo,
+      endpoint: ENDPOINT,
+      welcomeDir: args.welcome ?? '../lcw-welcome/signup/src',
+      standInPort: Number(args['stand-in-port'] ?? 4610),
+      pathSegment
+    })
+  } catch (error) {
+    // Counted, so the summary still says what passed before it
+    check('the alpha sign-up checks ran to the end', false, error.message)
+  }
+}
 
 console.log(failures === 0 ? '\nAll checks passed.' : `\n${failures} check(s) failed.`)
 process.exit(failures === 0 ? 0 : 1)

@@ -24,8 +24,8 @@ jobs:
           node-version: '24'
           cache: npm
 
-      # The root postinstall also installs src/authorizer's own dependencies,
-      # which its tests import.
+      # The root postinstall also installs src/authorizer's and src's own
+      # dependencies, which their tests import.
       - name: Install dependencies
         run: npm ci
 
