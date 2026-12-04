@@ -1,16 +1,18 @@
 // The clients' limits: each call gives up a second after sending with no
-// answer, and is tried once.
+// answer, and is tried once, except the audit log's writes.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { GetItemCommand } from '@aws-sdk/client-dynamodb'
-import { tableClient } from '../shared/clients.mjs'
+import { InvokeCommand } from '@aws-sdk/client-lambda'
+import { auditClient, tableClient } from '../shared/clients.mjs'
+import { lambdaClient } from '../alpha-invites-start/index.mjs'
 import { quiet } from './helpers.mjs'
 
 quiet()
 
-// Sends `command` to a local server that never answers, with the client's
-// endpoint pointed at it; answers how long the client took to give up and
+// Sends `command` to a local server that never answers, with the clients'
+// endpoints pointed at it; answers how long the client took to give up and
 // how many requests it made
 async function againstSilence (makeClient, command) {
   const seen = []
@@ -19,6 +21,7 @@ async function againstSilence (makeClient, command) {
   const endpoint = `http://127.0.0.1:${server.address().port}`
   const settings = {
     DYNAMO_ENDPOINT_URL: endpoint,
+    LAMBDA_ENDPOINT_URL: endpoint,
     AWS_REGION: 'us-east-1',
     AWS_ACCESS_KEY_ID: 'test',
     AWS_SECRET_ACCESS_KEY: 'test'
@@ -44,4 +47,14 @@ test('the table client gives up a second after sending with no answer, and tries
   const { took, requests } = await againstSilence(tableClient, new GetItemCommand({ TableName: 't', Key: { key: { S: 'k' } } }))
   assert.ok(took >= 900 && took < 4000, `gave up after ${took} ms`)
   assert.equal(requests, 1)
+})
+
+test('the Lambda client gives up a second after sending with no answer, and tries once', { timeout: 10_000 }, async () => {
+  const { took, requests } = await againstSilence(lambdaClient, new InvokeCommand({ FunctionName: 'f', InvocationType: 'Event' }))
+  assert.ok(took >= 900 && took < 4000, `gave up after ${took} ms`)
+  assert.equal(requests, 1)
+})
+
+test("the audit log's client keeps the SDK's retries", async () => {
+  assert.equal(await auditClient().config.maxAttempts(), 3)
 })

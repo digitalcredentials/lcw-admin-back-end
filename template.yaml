@@ -5,8 +5,8 @@ Description: >
   queue. An HTTP API whose every route is gated by a zcap-signature Lambda
   authorizer that admits only DIDs registered in this stack's own admin table.
   Reads and writes the wallet accounts table owned by the lcw-back-end stack.
-  Reads the lcw-welcome sign-up stack's sign-ups and counters tables. Touches
-  nothing else.
+  Reads the lcw-welcome sign-up stack's sign-ups and counters tables, and
+  invokes its invite function. Touches nothing else.
 
 Parameters:
   AccountTableName:
@@ -74,6 +74,19 @@ Parameters:
       output). This stack reads only its invite-run row and the invite-run#
       records, which say how "invite the next N" runs went.
     Default: lcw-welcome-counters
+  InviteFunctionName:
+    Type: String
+    Description: >
+      lcw-welcome's "invite the next N" function, which POST /alpha-invites
+      starts in the background. Owned by the lcw-welcome sign-up stack.
+    Default: lcw-welcome-invite
+  LambdaEndpointUrl:
+    Type: String
+    Description: >
+      Local development only: a Lambda endpoint to invoke the invite function
+      at instead of the real service (a stand-in, for sam local). Left empty in
+      every deployed environment.
+    Default: ''
 
 Conditions:
   HasApiDomain: !Not [!Equals [!Ref ApiDomainName, '']]
@@ -526,6 +539,71 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /aws/lambda/lcw-admin-alpha-signups-get
+      RetentionInDays: 30
+
+  # Starts "invite the next N" in the background and answers its runId. Never
+  # retries the invoke: a retried start is a second run.
+  AlphaInvitesStartFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-invites-start
+      Description: Starts lcw-welcome's "invite the next N", recording it first
+      CodeUri: src/
+      Handler: alpha-invites-start/index.handler
+      MemorySize: 256
+      # Two reads, an audit record with its retries, the invoke, and perhaps a
+      # correction: about 15 seconds at worst. Being killed after the invoke
+      # would lose the runId the console follows the run by.
+      Timeout: 20
+      Environment:
+        Variables:
+          COUNTERS_TABLE_NAME: !Ref CountersTableName
+          INVITE_FUNCTION_NAME: !Ref InviteFunctionName
+          LAMBDA_ENDPOINT_URL: !Ref LambdaEndpointUrl
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CountersTableName}
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - invite-run
+                    - invite-run#*
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt AuditTable.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${InviteFunctionName}
+      LoggingConfig:
+        LogGroup: !Ref AlphaInvitesStartLogGroup
+      Events:
+        StartRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: POST
+            Path: /alpha-invites
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-invites-start/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaInvitesStartLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-invites-start
       RetentionInDays: 30
 
   AlphaInvitesGetFunction:

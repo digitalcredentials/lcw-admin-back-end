@@ -95,8 +95,9 @@ letter case aside.
 **A request body has to be authenticated in two places.** An HTTP API
 authorizer event carries headers but no body, so verifying the signature proves
 the signed `Digest` header is genuine while proving nothing about the bytes that
-actually arrived. No handler acts on a body today, but one that does must
-re-check it against that digest and refuse a mismatch.
+actually arrived. So a handler that acts on a body re-checks it against that
+digest and refuses a mismatch (`readBody` in
+[`src/shared/request.mjs`](src/shared/request.mjs)).
 
 That is only worth anything if the digest was signed, and by default it is not
 always required to be. `@interop/http-signature-zcap-verify` adds `digest` to
