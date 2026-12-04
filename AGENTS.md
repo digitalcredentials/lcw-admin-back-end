@@ -10,10 +10,12 @@ covers only how to get a working environment and what to run in it.
 
 ## What you need running
 
-The admin API talks to **DynamoDB only** — no S3, no WAS, no login API. The
-only AWS SDK client any handler imports is `@aws-sdk/client-dynamodb`; the rest
-of their dependencies are the `@interop` signing and digest libraries. So the
-admin loop is three processes, not the wallet's six:
+The admin API talks to **DynamoDB**, and to one Lambda function (lcw-welcome's
+"invite the next N") — no S3, no WAS, no login API. The AWS SDK clients are
+`@aws-sdk/client-dynamodb` and, used only by `POST /alpha-invites`,
+`@aws-sdk/client-lambda`; the rest of the dependencies are the `@interop`
+signing and digest libraries. So the admin loop is three processes, not the
+wallet's six:
 
 | Process | Port | From |
 | --- | --- | --- |
@@ -72,7 +74,7 @@ console's `VITE_ADMIN_API_BASE_URL` and `smoke.mjs --base` all name it.
 ## Tests
 
 ```bash
-npm test                                         # 12 authorizer unit tests, in-process
+npm test                                         # authorizer and alpha sign-up unit tests, in-process
 node scripts/smoke.mjs --passphrase 'a long passphrase'   # the whole API, end to end
 ```
 
@@ -87,10 +89,32 @@ filters and reads them, deletes both, and checks the deletions were recorded
 with the whole row, including the digest strip attack against `POST /login`.
 It never touches accounts it did not create.
 
-**`npm ci` at the root installs `src/authorizer`'s dependencies too**, through a
-`postinstall` hook. It has to: the authorizer keeps its own `package.json` and
-its tests import `aws-sdk-client-mock` from there, so a clean checkout that ran
-only the root install used to fail `npm test` with
+With `--alpha` it also checks the alpha sign-up routes
+(`scripts/smoke-alpha.mjs`). They need two more things:
+
+- **lcw-welcome's `signup/src`, from its `main`, with its packages
+  installed** (`npm ci` there), passed as `--welcome <path>` (default
+  `../lcw-welcome/signup/src`). The smoke runs its real "invite the next N"
+  code behind a stand-in for Lambda's Invoke API on `127.0.0.1:4610`
+  (`--stand-in-port`), one start at a time as the deployed function runs. It
+  imports that code's internal modules, so another branch can fail it.
+- **The API started with `LambdaEndpointUrl`** pointing at that stand-in:
+  add `LambdaEndpointUrl=http://host.docker.internal:4610` to
+  `--parameter-overrides`. (Docker Desktop provides that name. On Linux it
+  doesn't, and the stand-in listens only on `127.0.0.1`, so this hasn't been
+  tried there.) Without it,
+  `POST /alpha-invites` refuses to start anything: a local API starting the
+  real invite function would invite real people.
+
+It creates lcw-welcome's two tables locally if they're missing, resets the
+local `invite-run` row, and seeds sign-ups of its own
+(`alpha-smoke-*@example.org`). After `sam build`, restart `sam local`:
+`--warm-containers EAGER` keeps running the old build.
+
+**`npm ci` at the root installs `src/authorizer`'s and `src`'s dependencies
+too**, through a `postinstall` hook. It has to: the authorizer keeps its own
+`package.json` and its tests import `aws-sdk-client-mock` from there, so a
+clean checkout that ran only the root install used to fail `npm test` with
 `ERR_MODULE_NOT_FOUND: Cannot find package 'aws-sdk-client-mock'`.
 
 ## CI
