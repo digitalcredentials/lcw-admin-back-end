@@ -8,7 +8,14 @@
   "engines": {
     "node": ">=24.0"
   },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "3.1175.0",
     "@interop/http-digest-header": "^3.0.1"
+  },
+  "devDependencies": {
+    "aws-sdk-client-mock": "^4.1.0"
   }
 }

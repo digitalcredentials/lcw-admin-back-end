@@ -9,8 +9,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "postinstall": "npm ci --include=dev --prefix src/authorizer",
-    "test": "npm --prefix src/authorizer test",
+    "postinstall": "npm ci --include=dev --prefix src/authorizer && npm ci --include=dev --prefix src",
+    "test": "npm --prefix src/authorizer test && npm --prefix src test",
     "add-admin": "node scripts/add-admin.mjs"
   },
   "devDependencies": {
