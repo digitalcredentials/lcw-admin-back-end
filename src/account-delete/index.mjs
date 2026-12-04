@@ -1,4 +1,5 @@
 import { appendRecord } from '../shared/audit.mjs'
+import { adminFrom, json, pathEmail } from '../shared/request.mjs'
 import {
   DynamoDBClient,
   GetItemCommand,
@@ -13,28 +14,8 @@ const dynamoClient = new DynamoDBClient(
 const ACCOUNT_TABLE_NAME = process.env.ACCOUNT_TABLE_NAME ?? 'lcw-accounts'
 const AUDIT_TABLE_NAME = process.env.AUDIT_TABLE_NAME ?? 'lcw-admin-audit'
 
-
-const json = (statusCode, body) => ({
-  statusCode,
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body)
-})
-
-const pathEmail = (event) => {
-  const raw = event.pathParameters?.email ?? ''
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
 export const handler = async (event) => {
-  const context = event.requestContext?.authorizer?.lambda ?? {}
-  const admin = {
-    adminDid: String(context.adminDid ?? ''),
-    adminEmail: String(context.adminEmail ?? '')
-  }
+  const admin = adminFrom(event)
   // Nothing destructive happens unattributed. An empty identity means the
   // authorizer context did not arrive, which is a misconfiguration, not a
   // request to be honoured with an anonymous audit record.
