@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { READ as SIGNUPS_GET_READ } from '../alpha-signups-get/index.mjs'
+import { READ as PUT_BACK_READ, WRITE as PUT_BACK_WRITE } from '../alpha-signup-put-back/index.mjs'
 
 const template = await readFile(new URL('../../template.yaml', import.meta.url), 'utf8')
 
@@ -42,13 +43,23 @@ test('GET /alpha-signups: IAM allows exactly the attributes the code reads', () 
   assert.deepEqual(attributes('AlphaSignupsGetFunction', 'dynamodb:Query'), sorted(SIGNUPS_GET_READ))
 })
 
+test('put-back: IAM allows exactly the key and the attributes the code reads', () => {
+  assert.deepEqual(attributes('AlphaSignupPutBackFunction', 'dynamodb:GetItem'), sorted(['email', ...PUT_BACK_READ]))
+})
+
+test('put-back: IAM allows exactly the key and the attributes the code writes', () => {
+  assert.deepEqual(attributes('AlphaSignupPutBackFunction', 'dynamodb:UpdateItem'), sorted(['email', ...PUT_BACK_WRITE]))
+})
+
 // What lcw-welcome keeps about a person's code (store.mjs). The lists above
 // match the code; this keeps the code from asking for these, in both places.
 const CODE_ATTRIBUTES = ['code', 'link', 'expiresAt']
 
 test('no alpha route can read or write a code, its invite link or its expiry', () => {
   for (const [name, action] of [
-    ['AlphaSignupsGetFunction', 'dynamodb:Query']
+    ['AlphaSignupsGetFunction', 'dynamodb:Query'],
+    ['AlphaSignupPutBackFunction', 'dynamodb:GetItem'],
+    ['AlphaSignupPutBackFunction', 'dynamodb:UpdateItem']
   ]) {
     const allowed = attributes(name, action)
     assert.deepEqual(allowed.filter((attribute) => CODE_ATTRIBUTES.includes(attribute)), [], `${name} ${action}`)

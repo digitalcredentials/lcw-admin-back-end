@@ -5,8 +5,9 @@ Description: >
   queue. An HTTP API whose every route is gated by a zcap-signature Lambda
   authorizer that admits only DIDs registered in this stack's own admin table.
   Reads and writes the wallet accounts table owned by the lcw-back-end stack.
-  Reads the lcw-welcome sign-up stack's sign-ups and counters tables, and
-  invokes its invite function. Touches nothing else.
+  Reads the lcw-welcome sign-up stack's sign-ups and counters tables, puts a
+  failed sign-up back in the queue, and invokes its invite function. Touches
+  nothing else.
 
 Parameters:
   AccountTableName:
@@ -656,6 +657,83 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /aws/lambda/lcw-admin-alpha-invites-get
+      RetentionInDays: 30
+
+  # Puts a failed sign-up back in the queue, recording it first. The only write
+  # this stack makes to lcw-welcome's tables.
+  AlphaSignupPutBackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: lcw-admin-alpha-signup-put-back
+      Description: Puts a failed alpha sign-up back in the queue, recording it first
+      CodeUri: src/
+      Handler: alpha-signup-put-back/index.handler
+      MemorySize: 256
+      # A read, an audit record with its retries, the write, and perhaps a
+      # correction with its retries: about 13 seconds at worst
+      Timeout: 20
+      Environment:
+        Variables:
+          SIGNUPS_TABLE_NAME: !Ref SignupsTableName
+      Policies:
+        - Statement:
+            # The read and the write name only these attributes, besides the
+            # key (READ and WRITE in alpha-signup-put-back/index.mjs; kept in
+            # step by test/template.test.mjs). The row also holds the person's
+            # registration code and invite link, which the code never asks for.
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SignupsTableName}
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:Attributes:
+                    - email
+                    - status
+                    - failures
+                StringEqualsIfExists:
+                  dynamodb:Select: SPECIFIC_ATTRIBUTES
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SignupsTableName}
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:Attributes:
+                    - email
+                    - status
+                    - failures
+                StringEqualsIfExists:
+                  dynamodb:ReturnValues: NONE
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt AuditTable.Arn
+      LoggingConfig:
+        LogGroup: !Ref AlphaSignupPutBackLogGroup
+      Events:
+        PutBackRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AdminHttpApi
+            Method: POST
+            Path: /alpha-signups/{email}/put-back
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Format: esm
+        Platform: node
+        Sourcemap: false
+        OutExtension:
+          - .js=.mjs
+        EntryPoints:
+          - alpha-signup-put-back/index.mjs
+        Banner:
+          - js=import { createRequire as __lcwCreateRequire } from 'module'; const require = __lcwCreateRequire(import.meta.url);
+
+  AlphaSignupPutBackLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/lcw-admin-alpha-signup-put-back
       RetentionInDays: 30
 
   # ---- Tables owned by this stack
